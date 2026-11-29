@@ -1,0 +1,44 @@
+#pragma once
+
+#import <CoreGraphics/CoreGraphics.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mac {
+
+struct VirtualDisplaySpec {
+    std::string name;      // shown in System Settings > Displays
+    unsigned width = 1920;  // pixels (portrait: 1080 x 1920)
+    unsigned height = 1080;
+    double refresh_hz = 60.0;
+    bool hidpi = false;     // true: 2x backing, UI at width/2 x height/2 points
+};
+
+// Owns a set of virtual displays; they disappear when this is destroyed or
+// destroy_all() runs. macOS takes ~0.5-1 s to bring each one online.
+class VirtualDisplays {
+public:
+    VirtualDisplays();
+    ~VirtualDisplays();
+    VirtualDisplays(const VirtualDisplays&) = delete;
+    VirtualDisplays& operator=(const VirtualDisplays&) = delete;
+
+    // Returns the new display id, or kCGNullDirectDisplay on failure.
+    CGDirectDisplayID create(const VirtualDisplaySpec& spec, std::string& error);
+    void destroy_all();
+    const std::vector<CGDirectDisplayID>& ids() const { return ids_; }
+
+    // Places the given displays left to right (in vector order) along the
+    // top edge of `anchor`'s right side, so the cursor walks across them in
+    // the same order as the screens around the wearer.
+    static bool arrange_row(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row, std::string& error);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::vector<CGDirectDisplayID> ids_;
+};
+
+}  // namespace mac

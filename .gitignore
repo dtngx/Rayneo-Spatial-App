@@ -1,4 +1,5 @@
 build/
+build-mac/
 out/
 .vs/
 *.user

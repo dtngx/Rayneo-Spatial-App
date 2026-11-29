@@ -1,0 +1,33 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main, mac-port]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15  # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S mac -B build-mac -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build-mac
+
+      - name: Package app
+        run: |
+          cd build-mac
+          ditto -c -k --keepParent "RayNeo Spatial.app" "RayNeo-Spatial-macOS.zip"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: RayNeo-Spatial-macOS
+          path: build-mac/RayNeo-Spatial-macOS.zip
+
+      - name: Self tests
+        run: ctest --test-dir build-mac --output-on-failure

@@ -10,7 +10,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
+#define _getpid getpid
+#endif
 #include <string>
 #include <vector>
 
@@ -1080,6 +1085,7 @@ int main() {
     return failures == 0 ? 0 : 1;
 }
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -1150,3 +1156,69 @@ bool run_calibration_tool(const std::wstring& argument, std::string& output, uns
 }
 
 }  // namespace
+
+#else  // !_WIN32
+
+#include <sys/wait.h>
+
+namespace {
+
+std::string utf8_from_utf32(const std::wstring& wide) {
+    std::string out;
+    for (const wchar_t ch : wide) {
+        const unsigned long c = static_cast<unsigned long>(ch);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+        } else if (c < 0x800) {
+            out.push_back(static_cast<char>(0xc0 | (c >> 6)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3f)));
+        } else if (c < 0x10000) {
+            out.push_back(static_cast<char>(0xe0 | (c >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3f)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3f)));
+        } else {
+            out.push_back(static_cast<char>(0xf0 | (c >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3f)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3f)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3f)));
+        }
+    }
+    return out;
+}
+
+// POSIX twin of the Windows helper below: the tool path comes from the build
+// (RAYNEO_CALIBRATE_TOOL) and the argument is passed as UTF-8.
+bool run_calibration_tool(const std::wstring& argument, std::string& output, unsigned long& exit_code) {
+    output.clear();
+    exit_code = 0;
+#ifdef RAYNEO_CALIBRATE_TOOL
+    const std::string tool = RAYNEO_CALIBRATE_TOOL;
+#else
+    const std::string tool = "./orientation_calibrate";
+#endif
+    std::error_code exists_error;
+    if (!std::filesystem::exists(tool, exists_error)) {
+        std::printf("    %s not found (build all targets)\n", tool.c_str());
+        return false;
+    }
+    const std::string command = "'" + tool + "' '" + utf8_from_utf32(argument) + "' 2>&1 </dev/null";
+    FILE* pipe = popen(command.c_str(), "r");
+    if (pipe == nullptr) {
+        return false;
+    }
+    char buffer[512];
+    size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof(buffer), pipe)) > 0) {
+        output.append(buffer, read);
+    }
+    const int status = pclose(pipe);
+    if (status == -1 || !WIFEXITED(status)) {
+        return false;
+    }
+    exit_code = static_cast<unsigned long>(WEXITSTATUS(status));
+    return true;
+}
+
+}  // namespace
+
+#endif  // _WIN32
