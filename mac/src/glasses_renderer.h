@@ -35,6 +35,13 @@ public:
     id<MTLDevice> device() const;
     CVMetalTextureCacheRef texture_cache() const;
     NSScreen* screen() const;
+    CGDirectDisplayID display() const;
+
+    // Re-finds the glasses' screen by display id and moves the window onto
+    // it. macOS rearranges displays asynchronously after virtual displays
+    // appear, which can leave the window on another screen. Returns true
+    // when the window had to move (the NSScreen may be a new object).
+    bool follow_display();
 
     // Draws one frame (blocks until a drawable is free).
     void render(const gt::Quat& head, float fov_horizontal_deg, const std::vector<RenderScreen>& screens);

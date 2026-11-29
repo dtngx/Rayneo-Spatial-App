@@ -70,6 +70,17 @@ struct GlassesRenderer::Impl {
     id<MTLTexture> depth = nil;
     CVMetalTextureCacheRef cache = nullptr;
     NSScreen* screen = nil;
+    CGDirectDisplayID display = kCGNullDirectDisplay;
+
+    void place(NSScreen* target) {
+        screen = target;
+        const NSRect frame = target.frame;
+        [window setFrame:frame display:YES];
+        layer.contentsScale = target.backingScaleFactor;
+        layer.drawableSize = CGSizeMake(frame.size.width * target.backingScaleFactor,
+                                        frame.size.height * target.backingScaleFactor);
+        [window orderFrontRegardless];
+    }
 };
 
 GlassesRenderer::GlassesRenderer() : impl_(std::make_unique<Impl>()) {}
@@ -82,6 +93,7 @@ bool GlassesRenderer::init(NSScreen* glasses, std::string& error) {
     close();
     Impl& r = *impl_;
     r.screen = glasses;
+    r.display = display_id_of(glasses);
     r.device = MTLCreateSystemDefaultDevice();
     if (r.device == nil) {
         error = "no Metal device";
@@ -130,7 +142,7 @@ bool GlassesRenderer::init(NSScreen* glasses, std::string& error) {
     }
 
     const NSRect frame = glasses.frame;
-    r.window = [[NSWindow alloc] initWithContentRect:frame
+    r.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, frame.size.width, frame.size.height)
                                            styleMask:NSWindowStyleMaskBorderless
                                              backing:NSBackingStoreBuffered
                                                defer:NO
@@ -161,8 +173,7 @@ bool GlassesRenderer::init(NSScreen* glasses, std::string& error) {
     r.layer.opaque = YES;
     view.layer = r.layer;
     r.window.contentView = view;
-    [r.window setFrame:frame display:YES];
-    [r.window orderFrontRegardless];
+    r.place(glasses);
     return true;
 }
 
@@ -183,6 +194,28 @@ void GlassesRenderer::close() {
 
 id<MTLDevice> GlassesRenderer::device() const {
     return impl_->device;
+}
+
+CGDirectDisplayID GlassesRenderer::display() const {
+    return impl_->display;
+}
+
+bool GlassesRenderer::follow_display() {
+    Impl& r = *impl_;
+    if (r.window == nil || r.display == kCGNullDirectDisplay) {
+        return false;
+    }
+    for (NSScreen* candidate in NSScreen.screens) {
+        if (display_id_of(candidate) != r.display) {
+            continue;
+        }
+        const bool moved = !NSEqualRects(r.window.frame, candidate.frame) || candidate != r.screen;
+        if (moved) {
+            r.place(candidate);
+        }
+        return moved;
+    }
+    return false;  // glasses unplugged: leave the window where it is
 }
 
 CVMetalTextureCacheRef GlassesRenderer::texture_cache() const {

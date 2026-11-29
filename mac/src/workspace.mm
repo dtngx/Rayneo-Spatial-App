@@ -76,6 +76,30 @@ struct Workspace::Impl {
     gt::Quat held_yaw_twist;
     std::string last_head;
     int pending_captures = 0;
+    id screen_observer = nil;
+    uint64_t frame_count = 0;
+
+    // The window must sit on the glasses even after macOS rearranges the
+    // displays (it does so asynchronously once virtual displays appear).
+    void follow_glasses() {
+        if (renderer.follow_display()) {
+            attach_display_link();
+        }
+    }
+
+    void attach_display_link() {
+        if (link != nil) {
+            [link invalidate];
+            link = nil;
+        }
+        NSScreen* glasses = renderer.screen();
+        if (glasses == nil || link_target == nil) {
+            return;
+        }
+        link = [glasses displayLinkWithTarget:link_target selector:@selector(onFrame:)];
+        link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+        [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
 
     void notify() {
         if (on_status) {
@@ -166,7 +190,7 @@ bool Workspace::start(bool preview, std::string& error) {
     }
     if (!row.empty()) {
         std::string arrange_error;
-        if (!VirtualDisplays::arrange_row(CGMainDisplayID(), row, arrange_error)) {
+        if (!VirtualDisplays::arrange(CGMainDisplayID(), row, display_id_of(glasses), arrange_error)) {
             w.status.message = arrange_error;
         }
     }
@@ -218,16 +242,35 @@ bool Workspace::start(bool preview, std::string& error) {
     // 7. Frame pacing from the glasses' own refresh.
     w.link_target = [[RNDisplayLinkTarget alloc] init];
     w.link_target.workspace = this;
-    w.link = [glasses displayLinkWithTarget:w.link_target selector:@selector(onFrame:)];
-    w.link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
-    [w.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    w.attach_display_link();
     w.last_timestamp = 0.0;
+    w.frame_count = 0;
+    Impl* impl = impl_.get();
+    w.screen_observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification*) {
+                    impl->follow_glasses();
+                }];
+    for (const double delay : {0.5, 1.5, 3.0}) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           if (impl->status.state != WorkspaceState::stopped) {
+                               impl->follow_glasses();
+                           }
+                       });
+    }
     w.notify();
     return true;
 }
 
 void Workspace::stop() {
     Impl& w = *impl_;
+    if (w.screen_observer != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:w.screen_observer];
+        w.screen_observer = nil;
+    }
     if (w.link != nil) {
         [w.link invalidate];
         w.link = nil;
@@ -290,6 +333,9 @@ void Workspace::tick(double target_timestamp) {
                          ? static_cast<float>(std::clamp(target_timestamp - w.last_timestamp, 1e-4, 0.1))
                          : 1.0f / 120.0f;
     w.last_timestamp = target_timestamp;
+    if (++w.frame_count % 60 == 0) {
+        w.follow_glasses();  // cheap safety net besides the notification
+    }
 
     // Head pose: raw -> yaw hold -> smoother (as spatial_desk.cpp does).
     uint32_t epoch = 0;

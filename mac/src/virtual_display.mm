@@ -73,8 +73,8 @@ void VirtualDisplays::destroy_all() {
     ids_.clear();
 }
 
-bool VirtualDisplays::arrange_row(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row,
-                                  std::string& error) {
+bool VirtualDisplays::arrange(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row,
+                              CGDirectDisplayID glasses, std::string& error) {
     if (row.empty()) {
         return true;
     }
@@ -89,6 +89,10 @@ bool VirtualDisplays::arrange_row(CGDirectDisplayID anchor, const std::vector<CG
     for (const CGDirectDisplayID display : row) {
         CGConfigureDisplayOrigin(config, display, x, y);
         x += static_cast<int32_t>(CGDisplayPixelsWide(display));
+    }
+    if (glasses != kCGNullDirectDisplay && glasses != anchor) {
+        CGConfigureDisplayOrigin(config, glasses, static_cast<int32_t>(CGRectGetMinX(anchor_bounds)),
+                                 static_cast<int32_t>(CGRectGetMaxY(anchor_bounds)));
     }
     if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) != kCGErrorSuccess) {
         error = "virtuelle Bildschirme konnten nicht angeordnet werden";

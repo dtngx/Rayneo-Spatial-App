@@ -30,10 +30,12 @@ public:
     void destroy_all();
     const std::vector<CGDirectDisplayID>& ids() const { return ids_; }
 
-    // Places the given displays left to right (in vector order) along the
-    // top edge of `anchor`'s right side, so the cursor walks across them in
-    // the same order as the screens around the wearer.
-    static bool arrange_row(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row, std::string& error);
+    // Places `row` left to right (in vector order) along the top of
+    // `anchor`'s right edge, so the cursor walks across them in the order the
+    // wearer sees them, and parks `glasses` (if set) below `anchor`, out of
+    // that path.
+    static bool arrange(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row,
+                        CGDirectDisplayID glasses, std::string& error);
 
 private:
     struct Impl;
