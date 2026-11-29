@@ -48,6 +48,8 @@ if(RAYNEO_HID_STUB)
   target_include_directories(hidapi_stub PUBLIC tests/hidapi_stub_include)
   add_library(hidapi::hidapi ALIAS hidapi_stub)
 else()
+  # hidapi 0.14's CMakeLists predates CMake 4's minimum-version policy.
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
   FetchContent_Declare(hidapi
     GIT_REPOSITORY https://github.com/libusb/hidapi.git
     GIT_TAG hidapi-0.14.0
