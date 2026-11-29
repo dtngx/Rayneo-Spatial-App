@@ -10,6 +10,7 @@ enum class Hotkey {
     recenter,       // Ctrl+Shift+R (as on Windows)
     reading_hold,   // Ctrl+Alt+S: cycle the reading hold level
     toggle_yaw,     // Ctrl+Alt+Y: hold / release yaw tracking
+    stop,           // Ctrl+Alt+Q: leave the workspace (as on Windows)
 };
 
 void register_hotkeys(std::function<void(Hotkey)> handler);

@@ -41,6 +41,7 @@ void register_hotkeys(std::function<void(Hotkey)> handler) {
     add(Hotkey::recenter, kVK_ANSI_R, controlKey | shiftKey);
     add(Hotkey::reading_hold, kVK_ANSI_S, controlKey | optionKey);
     add(Hotkey::toggle_yaw, kVK_ANSI_Y, controlKey | optionKey);
+    add(Hotkey::stop, kVK_ANSI_Q, controlKey | optionKey);
 }
 
 void unregister_hotkeys() {

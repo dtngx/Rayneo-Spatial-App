@@ -31,7 +31,7 @@ RayNeo GT / GT Max im Raum stehen bleiben und per Kopfbewegung angeschaut werden
    −45°, 0°, +45°) erscheinen in der Brille und in *Systemeinstellungen › Displays*.
    Fenster einfach mit der Maus nach rechts auf die virtuellen Bildschirme ziehen.
 4. **⌃⇧R** zentriert die Ansicht, **⌃⌥S** wechselt die Lese-Stabilisierung,
-   **⌃⌥Y** hält die Drehung an.
+   **⌃⌥Y** hält die Drehung an, **⌃⌥Q** beendet den Workspace.
 5. **Vorschau starten** zeigt Testbildschirme ohne virtuelle Displays.
 
 Einstellungen liegen in `~/Library/Application Support/RayNeo Spatial/`

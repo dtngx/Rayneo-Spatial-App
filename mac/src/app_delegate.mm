@@ -49,7 +49,7 @@ std::string shell_quote(const std::string& text) {
         });
     });
     mac::Workspace* workspace = _workspace.get();
-    mac::register_hotkeys([workspace](mac::Hotkey key) {
+    mac::register_hotkeys([workspace, weak_self](mac::Hotkey key) {
         switch (key) {
             case mac::Hotkey::recenter:
                 workspace->recenter();
@@ -59,6 +59,10 @@ std::string shell_quote(const std::string& text) {
                 break;
             case mac::Hotkey::toggle_yaw:
                 workspace->toggle_yaw_tracking();
+                break;
+            case mac::Hotkey::stop:
+                workspace->stop();
+                [weak_self refreshIcon];
                 break;
         }
     });
@@ -136,7 +140,7 @@ std::string shell_quote(const std::string& text) {
         [self add:menu title:@"Workspace starten" action:@selector(startWorkspace:) key:@""];
         [self add:menu title:@"Vorschau starten (Testbildschirme)" action:@selector(startPreview:) key:@""];
     } else {
-        [self add:menu title:@"Stoppen" action:@selector(stopWorkspace:) key:@""];
+        [self add:menu title:@"Stoppen (⌃⌥Q)" action:@selector(stopWorkspace:) key:@""];
         NSMenuItem* recenter = [self add:menu title:@"Zentrieren (⌃⇧R)" action:@selector(recenter:) key:@""];
         recenter.enabled = YES;
         NSMenuItem* yaw = [self add:menu title:@"Drehung mitführen (⌃⌥Y)" action:@selector(toggleYaw:) key:@""];
