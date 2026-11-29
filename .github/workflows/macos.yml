@@ -16,7 +16,7 @@ jobs:
         run: cmake -S mac -B build-mac -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build-mac
+        run: cmake --build build-mac --parallel -- -k
 
       - name: Package app
         run: |

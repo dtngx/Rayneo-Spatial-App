@@ -92,7 +92,7 @@ std::string shell_quote(const std::string& text) {
     if (image == nil) {
         _item.button.title = status.state == mac::WorkspaceState::running ? @"◉ RayNeo" : @"○ RayNeo";
     } else {
-        image.template = YES;
+        [image setTemplate:YES];
         _item.button.image = image;
     }
 }
