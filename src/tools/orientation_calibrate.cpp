@@ -5,7 +5,16 @@
 #include "util/utf8_path.h"
 
 #include <hidapi.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,6 +46,7 @@ std::atomic<bool> g_start_now{false};
 // lines with ReadFile (no CRT stream lock held at exit) and turns "q" or the
 // pipe closing into the normal cancel path, so the stream-off guard runs
 // before the process exits. A console stdin is left alone: Ctrl+C works there.
+#ifdef _WIN32
 void start_stdin_watcher() {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     if (input == nullptr || input == INVALID_HANDLE_VALUE || GetFileType(input) != FILE_TYPE_PIPE) {
@@ -104,6 +114,50 @@ struct CleanupDoneSignal {
         }
     }
 };
+
+#else
+void start_stdin_watcher() {
+    struct stat info {};
+    if (fstat(STDIN_FILENO, &info) != 0 || !S_ISFIFO(info.st_mode)) {
+        return;
+    }
+    std::thread([]() {
+        std::string pending;
+        char buffer[256];
+        for (;;) {
+            const ssize_t got = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+            if (got <= 0) {
+                g_cancel.store(true);  // the front end closed stdin or went away
+                return;
+            }
+            pending.append(buffer, static_cast<size_t>(got));
+            size_t newline = 0;
+            while ((newline = pending.find('\n')) != std::string::npos) {
+                const gt::CalibrationStdinCommand command =
+                    gt::parse_calibration_stdin_line(pending.substr(0, newline));
+                pending.erase(0, newline + 1);
+                if (command == gt::CalibrationStdinCommand::Cancel) {
+                    g_cancel.store(true);
+                } else if (command == gt::CalibrationStdinCommand::StartNow) {
+                    g_start_now.store(true);
+                }
+            }
+            if (pending.size() > 4096) {
+                pending.clear();
+            }
+        }
+    }).detach();
+}
+
+// Ctrl+C / SIGTERM / closing the terminal: cancel, so the normal path sends
+// stream-off before the process exits.
+extern "C" void posix_cancel_handler(int) {
+    g_cancel.store(true);
+}
+
+struct CleanupDoneSignal {};
+
+#endif  // _WIN32
 
 struct Options {
     std::string output_path;
@@ -327,6 +381,7 @@ bool parse_args(int argc, char** argv, Options& options) {
 // directory is found, so nested build directories keep working. Falls back to
 // the historical "two levels below the root" assumption if no marker is found.
 std::string default_output_path() {
+#ifdef _WIN32
     std::wstring executable(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(),
                                             static_cast<DWORD>(executable.size()));
@@ -334,6 +389,19 @@ std::string default_output_path() {
         return "config/orientation.json";
     }
     executable.resize(length);
+#elif defined(__APPLE__)
+    // The macOS app passes --output explicitly; this is the CLI fallback.
+    char raw[4096];
+    uint32_t raw_size = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &raw_size) != 0) {
+        return "config/orientation.json";
+    }
+    std::error_code canonical_error;
+    const std::filesystem::path executable = std::filesystem::weakly_canonical(raw, canonical_error);
+#else
+    std::error_code canonical_error;
+    const std::filesystem::path executable = std::filesystem::read_symlink("/proc/self/exe", canonical_error);
+#endif
     const std::filesystem::path executable_directory =
         std::filesystem::path(executable).parent_path();
     for (std::filesystem::path candidate = executable_directory;; candidate = candidate.parent_path()) {
@@ -658,6 +726,7 @@ bool cancel_requested_before_save() {
 // A filesystem error in the system's own words, as UTF-8 for the @@progress
 // line. error_code::message() is the localized text in the ANSI code page,
 // which is not valid UTF-8 on a non-English Windows.
+#ifdef _WIN32
 std::string system_error_utf8(const std::error_code& error) {
     if (error.category() != std::system_category()) {
         return error.message();  // CRT errno text: plain ASCII
@@ -677,6 +746,11 @@ std::string system_error_utf8(const std::error_code& error) {
     const std::string code = "Windows error " + std::to_string(error.value());
     return utf8.empty() ? code : utf8 + " (" + code + ")";
 }
+#else
+std::string system_error_utf8(const std::error_code& error) {
+    return error.message();
+}
+#endif
 
 // Which motion would pin down the weakest hard-iron direction, in head terms.
 std::string weak_axis_advice(const gt::Vec3& weak_package, const std::array<float, 9>& sensor_to_head) {
@@ -981,6 +1055,7 @@ int calibrate_orientation_flow(gt::GtHidDevice& device, const Options& options, 
 
 }  // namespace
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** wide_argv) {
     // Wide entry point, as in spatial_desk: the controller passes UTF-8 paths
     // through a wide command line, and a narrow argv would decode them with
@@ -1005,6 +1080,11 @@ int wmain(int argc, wchar_t** wide_argv) {
         argv.push_back(argument.data());
     }
     argv.push_back(nullptr);
+#else
+int main(int argc, char** posix_argv) {
+    std::vector<char*> argv(posix_argv, posix_argv + argc);
+    argv.push_back(nullptr);
+#endif
 
     Options options;
     if (!parse_args(argc, argv.data(), options)) {
@@ -1013,9 +1093,15 @@ int wmain(int argc, wchar_t** wide_argv) {
     if (options.output_path.empty()) {
         options.output_path = default_output_path();
     }
+#ifdef _WIN32
     g_cleanup_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     CleanupDoneSignal cleanup_done;  // before every device guard: destroyed after them
     SetConsoleCtrlHandler(console_handler, TRUE);
+#else
+    std::signal(SIGINT, posix_cancel_handler);
+    std::signal(SIGTERM, posix_cancel_handler);
+    std::signal(SIGHUP, posix_cancel_handler);
+#endif
     if (options.auto_advance) {
         start_stdin_watcher();
     }
