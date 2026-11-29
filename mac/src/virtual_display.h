@@ -12,7 +12,7 @@ struct VirtualDisplaySpec {
     std::string name;      // shown in System Settings > Displays
     unsigned width = 1920;  // pixels (portrait: 1080 x 1920)
     unsigned height = 1080;
-    double refresh_hz = 60.0;
+    double refresh_hz = 120.0;
     bool hidpi = false;     // true: 2x backing, UI at width/2 x height/2 points
 };
 
@@ -36,6 +36,12 @@ public:
     // that path.
     static bool arrange(CGDirectDisplayID anchor, const std::vector<CGDirectDisplayID>& row,
                         CGDirectDisplayID glasses, std::string& error);
+
+    // Switches a display to its highest refresh rate at the current
+    // resolution (the GT Max offers 120 Hz). Returns the previous mode for
+    // restore_mode(), or nullptr if nothing changed.
+    static CGDisplayModeRef prefer_high_refresh(CGDirectDisplayID display);
+    static void restore_mode(CGDirectDisplayID display, CGDisplayModeRef mode);
 
 private:
     struct Impl;

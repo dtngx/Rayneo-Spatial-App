@@ -166,7 +166,7 @@ bool GlassesRenderer::init(NSScreen* glasses, std::string& error) {
     r.layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     r.layer.framebufferOnly = YES;
     r.layer.displaySyncEnabled = YES;
-    r.layer.maximumDrawableCount = 3;
+    r.layer.maximumDrawableCount = 3;  // smooth pacing; the pose is sampled after nextDrawable
     r.layer.contentsScale = glasses.backingScaleFactor;
     r.layer.drawableSize = CGSizeMake(frame.size.width * glasses.backingScaleFactor,
                                       frame.size.height * glasses.backingScaleFactor);
@@ -226,8 +226,8 @@ NSScreen* GlassesRenderer::screen() const {
     return impl_->screen;
 }
 
-void GlassesRenderer::render(const gt::Quat& head, float fov_horizontal_deg,
-                             const std::vector<RenderScreen>& screens) {
+void GlassesRenderer::render(
+    const std::function<void(gt::Quat& head, float& fov_deg, std::vector<RenderScreen>& screens)>& prepare) {
     Impl& r = *impl_;
     if (r.layer == nil) {
         return;
@@ -237,6 +237,10 @@ void GlassesRenderer::render(const gt::Quat& head, float fov_horizontal_deg,
         if (drawable == nil) {
             return;
         }
+        gt::Quat head;
+        float fov_horizontal_deg = 46.0f;
+        std::vector<RenderScreen> screens;
+        prepare(head, fov_horizontal_deg, screens);
         const NSUInteger width = drawable.texture.width;
         const NSUInteger height = drawable.texture.height;
         if (r.depth == nil || r.depth.width != width || r.depth.height != height) {

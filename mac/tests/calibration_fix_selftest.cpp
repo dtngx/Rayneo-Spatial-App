@@ -27,9 +27,14 @@ int main() {
     }
     check(loaded, "flipped file is still a valid calibration");
     check(m[0] == -1.0f && m[4] == -1.0f && m[8] == 1.0f, "right and forward negated, up kept");
+    check(mac::calibration_marked_flipped(path), "file is marked as flipped");
+    std::array<float, 9> copy = m;
+    mac::flip_front_back(copy);
+    check(copy[0] == 1.0f && copy[4] == 1.0f && copy[8] == 1.0f, "in-memory flip matches the file flip");
     check(mac::flip_calibration_front_back(path, error) && gt::load_orientation_calibration(path, m, error) &&
               m[0] == 1.0f && m[4] == 1.0f,
           "flipping twice restores the original");
+    check(!mac::calibration_marked_flipped(path), "flipping twice clears the marker");
     std::ifstream in(path);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     check(text.find("\"extra\": 42") != std::string::npos, "other keys are kept");

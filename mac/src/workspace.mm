@@ -1,5 +1,6 @@
 #include "workspace.h"
 
+#include "calibration_fix.h"
 #include "glasses_renderer.h"
 #include "imu/imu_source.h"
 #include "imu/orientation_calibration.h"
@@ -12,27 +13,21 @@
 
 #import <QuartzCore/QuartzCore.h>
 
+#include <pthread.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
-
-@interface RNDisplayLinkTarget : NSObject
-@property(nonatomic, assign) mac::Workspace* workspace;
-- (void)onFrame:(CADisplayLink*)link;
-@end
-
-@implementation RNDisplayLinkTarget
-- (void)onFrame:(CADisplayLink*)link {
-    if (self.workspace != nullptr) {
-        self.workspace->tick(link.targetTimestamp);
-    }
-}
-@end
 
 namespace mac {
 namespace {
+
+using SteadyClock = std::chrono::steady_clock;
 
 const char* head_phase_text(gt::ImuStartPhase phase) {
     switch (phase) {
@@ -60,50 +55,146 @@ struct Slot {
 }  // namespace
 
 struct Workspace::Impl {
-    WorkspaceStatus status;
+    // Main thread only.
     std::function<void()> on_status;
     gt::Layout layout;
     VirtualDisplays displays;
     GlassesRenderer renderer;
     std::unique_ptr<gt::ImuSource> imu;
+    std::vector<Slot> slots;
+    id screen_observer = nil;
+    NSTimer* main_timer = nil;
+    CGDirectDisplayID glasses_display = kCGNullDirectDisplay;
+    CGDisplayModeRef glasses_previous_mode = nullptr;
+    int pending_captures = 0;
+    bool flip_front_back = true;
+
+    // Shared with the render thread; guarded by `mutex`.
+    mutable std::mutex mutex;
+    WorkspaceStatus status;
     gt::PoseSmoother smoother;
     gt::PoseSmoother::Config smoother_config;
-    std::vector<Slot> slots;
-    CADisplayLink* link = nil;
-    RNDisplayLinkTarget* link_target = nil;
-    double last_timestamp = 0.0;
     bool capture_yaw_hold = false;
+    bool reset_smoother = false;
     gt::Quat held_yaw_twist;
-    std::string last_head;
-    int pending_captures = 0;
-    id screen_observer = nil;
-    uint64_t frame_count = 0;
 
-    // The window must sit on the glasses even after macOS rearranges the
-    // displays (it does so asynchronously once virtual displays appear).
-    void follow_glasses() {
-        if (renderer.follow_display()) {
-            attach_display_link();
-        }
-    }
-
-    void attach_display_link() {
-        if (link != nil) {
-            [link invalidate];
-            link = nil;
-        }
-        NSScreen* glasses = renderer.screen();
-        if (glasses == nil || link_target == nil) {
-            return;
-        }
-        link = [glasses displayLinkWithTarget:link_target selector:@selector(onFrame:)];
-        link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
-        [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    }
+    // Render thread.
+    std::thread render_thread;
+    std::atomic<bool> rendering{false};
+    std::atomic<int> phase{-1};
 
     void notify() {
         if (on_status) {
             on_status();
+        }
+    }
+
+    // The window must sit on the glasses even after macOS rearranges the
+    // displays (it does so asynchronously once virtual displays appear).
+    void follow_glasses() {
+        renderer.follow_display();
+    }
+
+    // Keeps the pointer out of the glasses' display: it is covered by the
+    // workspace window and only confuses as a fourth "screen".
+    void fence_cursor() {
+        if (glasses_display == kCGNullDirectDisplay) {
+            return;
+        }
+        CGEventRef event = CGEventCreate(nullptr);
+        if (event == nullptr) {
+            return;
+        }
+        const CGPoint p = CGEventGetLocation(event);
+        CFRelease(event);
+        const CGRect glasses = CGDisplayBounds(glasses_display);
+        if (!CGRectContainsPoint(glasses, p)) {
+            return;
+        }
+        const CGRect main = CGDisplayBounds(CGMainDisplayID());
+        const CGPoint target{std::clamp(p.x, CGRectGetMinX(main) + 2.0, CGRectGetMaxX(main) - 2.0),
+                             std::clamp(p.y, CGRectGetMinY(main) + 2.0, CGRectGetMaxY(main) - 2.0)};
+        CGWarpMouseCursorPosition(target);
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+
+    void render_loop() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        auto last = SteadyClock::now();
+        bool first = true;
+        while (rendering.load(std::memory_order_relaxed)) {
+            renderer.render([&](gt::Quat& head, float& fov_deg, std::vector<RenderScreen>& screens) {
+                // Sampled right after the drawable is free: the newest pose.
+                const auto now = SteadyClock::now();
+                const float dt = first ? 1.0f / 120.0f
+                                       : std::clamp(std::chrono::duration<float>(now - last).count(), 1e-4f, 0.1f);
+                first = false;
+                last = now;
+                head = pose(dt);
+                fov_deg = layout.fov_deg;
+                build_screens(head, screens);
+            });
+            const int p = static_cast<int>(imu->start_phase());
+            if (phase.exchange(p) != p) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    std::lock_guard<std::mutex> lock(mutex);
+                    status.head = head_phase_text(static_cast<gt::ImuStartPhase>(p));
+                });
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    notify();
+                });
+            }
+        }
+    }
+
+    // Raw pose -> yaw hold -> smoother, as spatial_desk.cpp does.
+    gt::Quat pose(float dt) {
+        uint32_t epoch = 0;
+        gt::Quat head = imu->orientation(epoch);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (reset_smoother) {
+            smoother.reset();
+            reset_smoother = false;
+        }
+        if (capture_yaw_hold) {
+            held_yaw_twist = gt::quat_twist_about(head, 0.0f, 0.0f, 1.0f);
+            capture_yaw_hold = false;
+        }
+        if (!status.yaw_tracking) {
+            const gt::Quat twist = gt::quat_twist_about(head, 0.0f, 0.0f, 1.0f);
+            const gt::Quat swing = gt::quat_multiply(gt::quat_conjugate(twist), head);
+            head = gt::quat_multiply(held_yaw_twist, swing);
+        }
+        smoother.note_source_epoch(epoch);
+        return smoother.update(head, dt);
+    }
+
+    // Capture tiering: full rate for screens in or near view, a trickle for
+    // the rest (CapturePolicy, simplified to the screen centre's position).
+    void build_screens(const gt::Quat& head, std::vector<RenderScreen>& screens) {
+        const gt::Mat4 vp = gt::view_projection(head, layout.fov_deg, 16.0f / 9.0f);
+        screens.reserve(slots.size());
+        for (Slot& slot : slots) {
+            RenderScreen screen;
+            screen.layout = slot.layout;
+            if (slot.capture) {
+                screen.texture = slot.capture->latest_texture();
+                const gt::ScreenLayout& l = slot.layout;
+                const float yaw = l.yaw_deg * static_cast<float>(M_PI) / 180.0f;
+                const float pitch = l.pitch_deg * static_cast<float>(M_PI) / 180.0f;
+                const auto clip = gt::mat4_transform_point(vp, std::sin(yaw) * std::cos(pitch) * l.distance_m,
+                                                           std::sin(pitch) * l.distance_m,
+                                                           std::cos(yaw) * std::cos(pitch) * l.distance_m);
+                const bool in_view = clip[3] > 0.0f && std::fabs(clip[0] / clip[3]) < 2.0f &&
+                                     std::fabs(clip[1] / clip[3]) < 2.5f;
+                const int active = std::clamp(layout.capture_policy.active_fps, 30, 120);
+                const int want = in_view ? active : std::max(1, layout.capture_policy.mid_fps);
+                if (want != slot.fps) {
+                    slot.fps = want;
+                    slot.capture->set_fps(want);
+                }
+            }
+            screens.push_back(screen);
         }
     }
 };
@@ -118,8 +209,16 @@ void Workspace::set_status_callback(std::function<void()> callback) {
     impl_->on_status = std::move(callback);
 }
 
+void Workspace::set_flip_front_back(bool flip) {
+    impl_->flip_front_back = flip;
+}
+
 WorkspaceStatus Workspace::status() const {
-    WorkspaceStatus s = impl_->status;
+    WorkspaceStatus s;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        s = impl_->status;
+    }
     if (impl_->imu) {
         s.imu_rate_hz = impl_->imu->sample_rate_hz();
     }
@@ -139,12 +238,16 @@ bool Workspace::start(bool preview, std::string& error) {
         error = "Kopfkalibrierung fehlt. Bitte zuerst \"Kopf kalibrieren…\" ausführen (" + error + ")";
         return false;
     }
+    if (w.flip_front_back) {
+        flip_front_back(sensor_to_head);
+    }
     gt::MagCalibration mag;
     std::string mag_error;
     const bool have_mag = gt::load_mag_calibration(calibration_path(), mag, mag_error) && mag.valid;
 
     // 2. Layout.
     std::string layout_error;
+    w.status.message.clear();
     if (!gt::load_layout(layout_path(), w.layout, layout_error)) {
         w.layout = gt::default_layout();
         w.status.message = "layout.json nicht lesbar, Standard-Anordnung wird verwendet: " + layout_error;
@@ -167,7 +270,7 @@ bool Workspace::start(bool preview, std::string& error) {
             spec.name = "RayNeo " + screen.id;
             spec.width = slot.width;
             spec.height = slot.height;
-            spec.refresh_hz = 60.0;
+            spec.refresh_hz = 120.0;
             slot.display = w.displays.create(spec, error);
             if (slot.display == kCGNullDirectDisplay) {
                 w.displays.destroy_all();
@@ -179,7 +282,7 @@ bool Workspace::start(bool preview, std::string& error) {
         w.slots.push_back(std::move(slot));
     }
 
-    // 4. The glasses' display.
+    // 4. The glasses' display: 120 Hz if offered, parked out of the cursor's way.
     NSScreen* glasses = find_glasses_screen(w.displays.ids());
     if (glasses == nil) {
         w.displays.destroy_all();
@@ -188,13 +291,17 @@ bool Workspace::start(bool preview, std::string& error) {
                 "als erweiterten Bildschirm (nicht gespiegelt) einstellen";
         return false;
     }
+    w.glasses_display = display_id_of(glasses);
+    w.glasses_previous_mode = VirtualDisplays::prefer_high_refresh(w.glasses_display);
     if (!row.empty()) {
         std::string arrange_error;
-        if (!VirtualDisplays::arrange(CGMainDisplayID(), row, display_id_of(glasses), arrange_error)) {
+        if (!VirtualDisplays::arrange(CGMainDisplayID(), row, w.glasses_display, arrange_error)) {
             w.status.message = arrange_error;
         }
     }
     if (!w.renderer.init(glasses, error)) {
+        VirtualDisplays::restore_mode(w.glasses_display, w.glasses_previous_mode);
+        w.glasses_previous_mode = nullptr;
         w.displays.destroy_all();
         w.slots.clear();
         return false;
@@ -205,19 +312,22 @@ bool Workspace::start(bool preview, std::string& error) {
     w.status.preview = preview;
     w.status.screens = static_cast<int>(w.slots.size());
     w.pending_captures = 0;
+    Impl* impl = impl_.get();
     if (!preview) {
         for (Slot& slot : w.slots) {
             slot.capture = std::make_unique<DisplayCapture>(w.renderer.device(), w.renderer.texture_cache());
-            slot.fps = w.layout.capture_policy.active_fps > 60 ? 60 : w.layout.capture_policy.active_fps;
+            slot.fps = std::clamp(w.layout.capture_policy.active_fps, 30, 120);
             ++w.pending_captures;
-            Impl* impl = impl_.get();
             slot.capture->start(slot.display, slot.width, slot.height, slot.fps, [impl](const std::string& result) {
                 impl->pending_captures = std::max(0, impl->pending_captures - 1);
-                if (!result.empty()) {
-                    impl->status.message = result;
-                }
-                if (impl->pending_captures == 0 && impl->status.state == WorkspaceState::starting) {
-                    impl->status.state = WorkspaceState::running;
+                {
+                    std::lock_guard<std::mutex> lock(impl->mutex);
+                    if (!result.empty()) {
+                        impl->status.message = result;
+                    }
+                    if (impl->pending_captures == 0 && impl->status.state == WorkspaceState::starting) {
+                        impl->status.state = WorkspaceState::running;
+                    }
                 }
                 impl->notify();
             });
@@ -238,14 +348,17 @@ bool Workspace::start(bool preview, std::string& error) {
     w.smoother.configure(w.smoother_config);
     w.smoother.reset();
     w.status.yaw_tracking = true;
+    if (!have_mag) {
+        w.status.message = "Tipp: Kompass kalibrieren verhindert langsames Wegdriften";
+    }
 
-    // 7. Frame pacing from the glasses' own refresh.
-    w.link_target = [[RNDisplayLinkTarget alloc] init];
-    w.link_target.workspace = this;
-    w.attach_display_link();
-    w.last_timestamp = 0.0;
-    w.frame_count = 0;
-    Impl* impl = impl_.get();
+    // 7. Rendering on its own high-priority thread, paced by the glasses'
+    //    vsync (CAMetalLayer nextDrawable), independent of the main thread.
+    w.phase.store(-1);
+    w.rendering.store(true);
+    w.render_thread = std::thread([impl]() { impl->render_loop(); });
+
+    // 8. Main-thread housekeeping: follow display rearrangements, fence the cursor.
     w.screen_observer = [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidChangeScreenParametersNotification
                     object:nil
@@ -253,31 +366,33 @@ bool Workspace::start(bool preview, std::string& error) {
                 usingBlock:^(NSNotification*) {
                     impl->follow_glasses();
                 }];
-    for (const double delay : {0.5, 1.5, 3.0}) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-                           if (impl->status.state != WorkspaceState::stopped) {
-                               impl->follow_glasses();
-                           }
-                       });
-    }
+    __block int ticks = 0;
+    w.main_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0
+                                                   repeats:YES
+                                                     block:^(NSTimer*) {
+                                                         impl->fence_cursor();
+                                                         if (++ticks % 60 == 0) {
+                                                             impl->follow_glasses();
+                                                         }
+                                                     }];
+    [[NSRunLoop mainRunLoop] addTimer:w.main_timer forMode:NSRunLoopCommonModes];
     w.notify();
     return true;
 }
 
 void Workspace::stop() {
     Impl& w = *impl_;
+    if (w.main_timer != nil) {
+        [w.main_timer invalidate];
+        w.main_timer = nil;
+    }
     if (w.screen_observer != nil) {
         [[NSNotificationCenter defaultCenter] removeObserver:w.screen_observer];
         w.screen_observer = nil;
     }
-    if (w.link != nil) {
-        [w.link invalidate];
-        w.link = nil;
-    }
-    if (w.link_target != nil) {
-        w.link_target.workspace = nullptr;
-        w.link_target = nil;
+    w.rendering.store(false);
+    if (w.render_thread.joinable()) {
+        w.render_thread.join();  // nextDrawable times out after at most 1 s
     }
     for (Slot& slot : w.slots) {
         if (slot.capture) {
@@ -291,103 +406,52 @@ void Workspace::stop() {
     }
     w.renderer.close();
     w.displays.destroy_all();  // macOS moves any windows back to the real displays
-    const bool was_running = w.status.state != WorkspaceState::stopped;
-    w.status.state = WorkspaceState::stopped;
-    w.status.head.clear();
+    VirtualDisplays::restore_mode(w.glasses_display, w.glasses_previous_mode);
+    w.glasses_previous_mode = nullptr;
+    w.glasses_display = kCGNullDirectDisplay;
+    bool was_running = false;
+    {
+        std::lock_guard<std::mutex> lock(w.mutex);
+        was_running = w.status.state != WorkspaceState::stopped;
+        w.status.state = WorkspaceState::stopped;
+        w.status.head.clear();
+    }
     if (was_running) {
         w.notify();
     }
 }
 
 void Workspace::recenter() {
-    if (impl_->imu) {
-        impl_->imu->recenter();
-        impl_->smoother.reset();
+    Impl& w = *impl_;
+    if (w.imu) {
+        w.imu->recenter();
+        std::lock_guard<std::mutex> lock(w.mutex);
+        w.reset_smoother = true;
     }
 }
 
 void Workspace::cycle_reading_hold() {
     Impl& w = *impl_;
-    w.status.reading_hold = (w.status.reading_hold + 1) % gt::kReadingHoldLevels;
-    gt::apply_reading_hold(w.status.reading_hold, w.smoother_config);
-    w.smoother.configure(w.smoother_config);
+    {
+        std::lock_guard<std::mutex> lock(w.mutex);
+        w.status.reading_hold = (w.status.reading_hold + 1) % gt::kReadingHoldLevels;
+        gt::apply_reading_hold(w.status.reading_hold, w.smoother_config);
+        w.smoother.configure(w.smoother_config);
+    }
     w.notify();
 }
 
 void Workspace::toggle_yaw_tracking() {
     Impl& w = *impl_;
-    w.status.yaw_tracking = !w.status.yaw_tracking;
-    if (!w.status.yaw_tracking) {
-        w.capture_yaw_hold = true;
-    }
-    w.smoother.restart_prediction();  // the view steps; not a turn
-    w.notify();
-}
-
-void Workspace::tick(double target_timestamp) {
-    Impl& w = *impl_;
-    if (w.status.state == WorkspaceState::stopped || !w.imu) {
-        return;
-    }
-    const float dt = w.last_timestamp > 0.0
-                         ? static_cast<float>(std::clamp(target_timestamp - w.last_timestamp, 1e-4, 0.1))
-                         : 1.0f / 120.0f;
-    w.last_timestamp = target_timestamp;
-    if (++w.frame_count % 60 == 0) {
-        w.follow_glasses();  // cheap safety net besides the notification
-    }
-
-    // Head pose: raw -> yaw hold -> smoother (as spatial_desk.cpp does).
-    uint32_t epoch = 0;
-    gt::Quat head = w.imu->orientation(epoch);
-    if (w.capture_yaw_hold) {
-        w.held_yaw_twist = gt::quat_twist_about(head, 0.0f, 0.0f, 1.0f);
-        w.capture_yaw_hold = false;
-    }
-    if (!w.status.yaw_tracking) {
-        const gt::Quat twist = gt::quat_twist_about(head, 0.0f, 0.0f, 1.0f);
-        const gt::Quat swing = gt::quat_multiply(gt::quat_conjugate(twist), head);
-        head = gt::quat_multiply(w.held_yaw_twist, swing);
-    }
-    w.smoother.note_source_epoch(epoch);
-    head = w.smoother.update(head, dt);
-
-    // Capture tiering: full rate for screens in or near view, a trickle for
-    // the rest (CapturePolicy, simplified to the screen centre's position).
-    const float aspect = 16.0f / 9.0f;
-    const gt::Mat4 vp = gt::view_projection(head, w.layout.fov_deg, aspect);
-    std::vector<RenderScreen> screens;
-    screens.reserve(w.slots.size());
-    for (Slot& slot : w.slots) {
-        RenderScreen screen;
-        screen.layout = slot.layout;
-        if (slot.capture) {
-            screen.texture = slot.capture->latest_texture();
-            const gt::ScreenLayout& l = slot.layout;
-            const float yaw = l.yaw_deg * static_cast<float>(M_PI) / 180.0f;
-            const float pitch = l.pitch_deg * static_cast<float>(M_PI) / 180.0f;
-            const auto clip = gt::mat4_transform_point(vp, std::sin(yaw) * std::cos(pitch) * l.distance_m,
-                                                       std::sin(pitch) * l.distance_m,
-                                                       std::cos(yaw) * std::cos(pitch) * l.distance_m);
-            const bool in_view = clip[3] > 0.0f && std::fabs(clip[0] / clip[3]) < 2.0f &&
-                                 std::fabs(clip[1] / clip[3]) < 2.5f;
-            const int active = std::min(60, w.layout.capture_policy.active_fps);
-            const int want = in_view ? active : std::max(1, w.layout.capture_policy.mid_fps);
-            if (want != slot.fps) {
-                slot.fps = want;
-                slot.capture->set_fps(want);
-            }
+    {
+        std::lock_guard<std::mutex> lock(w.mutex);
+        w.status.yaw_tracking = !w.status.yaw_tracking;
+        if (!w.status.yaw_tracking) {
+            w.capture_yaw_hold = true;
         }
-        screens.push_back(screen);
+        w.smoother.restart_prediction();  // the view steps; not a turn
     }
-    w.renderer.render(head, w.layout.fov_deg, screens);
-
-    const std::string phase = head_phase_text(w.imu->start_phase());
-    if (phase != w.last_head) {
-        w.last_head = phase;
-        w.status.head = phase;
-        w.notify();
-    }
+    w.notify();
 }
 
 }  // namespace mac

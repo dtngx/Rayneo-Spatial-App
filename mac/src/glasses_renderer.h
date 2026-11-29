@@ -8,6 +8,7 @@
 #include "layout/layout.h"
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -43,8 +44,10 @@ public:
     // when the window had to move (the NSScreen may be a new object).
     bool follow_display();
 
-    // Draws one frame (blocks until a drawable is free).
-    void render(const gt::Quat& head, float fov_horizontal_deg, const std::vector<RenderScreen>& screens);
+    // Draws one frame. Blocks until a drawable is free, THEN calls `prepare`
+    // to sample the head pose and textures as late as possible, so the frame
+    // shows the newest pose. Safe to call from a render thread.
+    void render(const std::function<void(gt::Quat& head, float& fov_deg, std::vector<RenderScreen>& screens)>& prepare);
 
 private:
     struct Impl;

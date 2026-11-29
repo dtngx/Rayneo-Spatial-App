@@ -42,6 +42,15 @@ std::string shell_quote(const std::string& text) {
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     _workspace = std::make_unique<mac::Workspace>();
+    // Front/back correction: on by default (it fixed Kevin's GT Max), applied
+    // at load time so it survives a new calibration. An older build flipped
+    // the file itself; undo that once so the correction is not applied twice.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"RNFlipFrontBack" : @YES}];
+    if (mac::calibration_marked_flipped(mac::calibration_path())) {
+        std::string ignored;
+        mac::flip_calibration_front_back(mac::calibration_path(), ignored);
+    }
+    _workspace->set_flip_front_back([[NSUserDefaults standardUserDefaults] boolForKey:@"RNFlipFrontBack"]);
     __weak RNAppDelegate* weak_self = self;
     _workspace->set_status_callback([weak_self]() {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -163,8 +172,12 @@ std::string shell_quote(const std::string& text) {
         action:@selector(calibrateHead:)
            key:@""]
         .enabled = stopped;
-    [self add:menu title:@"Nicken/Neigen umkehren (Kalibrierung korrigieren)" action:@selector(flipFrontBack:) key:@""]
-        .enabled = calibrated;
+    NSMenuItem* flip = [self add:menu
+                           title:@"Nicken/Neigen umkehren"
+                          action:@selector(flipFrontBack:)
+                             key:@""];
+    flip.state = [[NSUserDefaults standardUserDefaults] boolForKey:@"RNFlipFrontBack"] ? NSControlStateValueOn
+                                                                                       : NSControlStateValueOff;
     [self add:menu title:@"Kompass kalibrieren… (optional)" action:@selector(calibrateCompass:) key:@""].enabled =
         stopped && calibrated;
     if (!mac::screen_capture_allowed()) {
@@ -249,18 +262,17 @@ std::string shell_quote(const std::string& text) {
 // Nod and tilt mirrored while yaw is right: the calibration swapped front
 // and back. Fix the file and restart the running workspace with it.
 - (void)flipFrontBack:(id)sender {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    const bool flip = ![defaults boolForKey:@"RNFlipFrontBack"];
+    [defaults setBool:flip forKey:@"RNFlipFrontBack"];
+    _workspace->set_flip_front_back(flip);
     const mac::WorkspaceStatus before = _workspace->status();
-    const bool was_running = before.state != mac::WorkspaceState::stopped;
-    if (was_running) {
+    if (before.state != mac::WorkspaceState::stopped) {
         _workspace->stop();
-    }
-    std::string error;
-    if (!mac::flip_calibration_front_back(mac::calibration_path(), error)) {
-        [self alert:@"Korrektur nicht möglich" text:ns(error)];
-        return;
-    }
-    if (was_running && !_workspace->start(before.preview, error)) {
-        [self alert:@"Neustart nicht möglich" text:ns(error)];
+        std::string error;
+        if (!_workspace->start(before.preview, error)) {
+            [self alert:@"Neustart nicht möglich" text:ns(error)];
+        }
     }
     [self refreshIcon];
 }

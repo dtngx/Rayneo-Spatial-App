@@ -47,4 +47,19 @@ bool flip_calibration_front_back(const std::string& path, std::string& error) {
     return true;
 }
 
+bool calibration_marked_flipped(const std::string& path) {
+    std::ifstream input(path);
+    if (!input) {
+        return false;
+    }
+    const nlohmann::ordered_json root = nlohmann::ordered_json::parse(input, nullptr, false);
+    return !root.is_discarded() && root.is_object() && root.value("mac_front_back_flipped", false);
+}
+
+void flip_front_back(std::array<float, 9>& sensor_to_head) {
+    for (size_t i = 0; i < 6; ++i) {
+        sensor_to_head[i] = -sensor_to_head[i];
+    }
+}
+
 }  // namespace mac

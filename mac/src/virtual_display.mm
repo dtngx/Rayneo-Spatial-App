@@ -101,4 +101,55 @@ bool VirtualDisplays::arrange(CGDirectDisplayID anchor, const std::vector<CGDire
     return true;
 }
 
+CGDisplayModeRef VirtualDisplays::prefer_high_refresh(CGDirectDisplayID display) {
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+    if (current == nullptr) {
+        return nullptr;
+    }
+    const size_t width = CGDisplayModeGetPixelWidth(current);
+    const size_t height = CGDisplayModeGetPixelHeight(current);
+    double best_rate = CGDisplayModeGetRefreshRate(current);
+    CGDisplayModeRef best = nullptr;
+    NSDictionary* options = @{(__bridge NSString*)kCGDisplayShowDuplicateLowResolutionModes : @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options);
+    if (modes != nullptr) {
+        for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (CGDisplayModeGetPixelWidth(mode) == width && CGDisplayModeGetPixelHeight(mode) == height &&
+                CGDisplayModeGetWidth(mode) == CGDisplayModeGetWidth(current) &&
+                CGDisplayModeGetRefreshRate(mode) > best_rate + 0.5) {
+                best_rate = CGDisplayModeGetRefreshRate(mode);
+                best = mode;
+            }
+        }
+    }
+    CGDisplayModeRef previous = nullptr;
+    if (best != nullptr) {
+        CGDisplayConfigRef config = nullptr;
+        if (CGBeginDisplayConfiguration(&config) == kCGErrorSuccess) {
+            CGConfigureDisplayWithDisplayMode(config, display, best, nullptr);
+            if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess) {
+                previous = CGDisplayModeRetain(current);
+            }
+        }
+    }
+    if (modes != nullptr) {
+        CFRelease(modes);
+    }
+    CGDisplayModeRelease(current);
+    return previous;
+}
+
+void VirtualDisplays::restore_mode(CGDirectDisplayID display, CGDisplayModeRef mode) {
+    if (mode == nullptr) {
+        return;
+    }
+    CGDisplayConfigRef config = nullptr;
+    if (CGBeginDisplayConfiguration(&config) == kCGErrorSuccess) {
+        CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr);
+        CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+    }
+    CGDisplayModeRelease(mode);
+}
+
 }  // namespace mac

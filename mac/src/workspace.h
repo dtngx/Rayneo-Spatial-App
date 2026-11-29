@@ -19,7 +19,7 @@ struct WorkspaceStatus {
     bool preview = false;
     std::string head;       // "connecting", "hold your head still", "tracking", ...
     std::string message;    // last error or note
-    int reading_hold = 2;
+    int reading_hold = 3;  // "high": steadiest text by default
     bool yaw_tracking = true;
     double imu_rate_hz = 0.0;
     int screens = 0;
@@ -47,8 +47,9 @@ public:
     // Called on the main queue whenever the status changes noticeably.
     void set_status_callback(std::function<void()> callback);
 
-    // Display link entry point (main thread).
-    void tick(double target_timestamp);
+    // Applies the front/back correction (calibration_fix.h) to the loaded
+    // head calibration. Takes effect on the next start().
+    void set_flip_front_back(bool flip);
 
 private:
     struct Impl;
