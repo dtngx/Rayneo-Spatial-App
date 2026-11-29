@@ -209,7 +209,6 @@ bool Workspace::start(bool preview, std::string& error) {
         w.imu->set_mag_calibration(mag);
         w.imu->set_mag_hard_iron_tracking(mag.earbuds);
     }
-    w.imu->set_raw_log_path((std::filesystem::path(log_directory()) / "last-session-imu.csv").string());
     w.imu->start();
     gt::apply_reading_hold(w.status.reading_hold, w.smoother_config);
     w.smoother.configure(w.smoother_config);
