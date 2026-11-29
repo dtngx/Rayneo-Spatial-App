@@ -71,6 +71,7 @@ add_library(rayneo_core STATIC
   ${CORE}/layout/layout.cpp
   ${CORE}/render/screen_geometry.cpp
   src/view_math.cpp
+  src/calibration_fix.cpp
 )
 target_include_directories(rayneo_core PUBLIC ${CORE} src)
 target_link_libraries(rayneo_core PUBLIC hidapi::hidapi nlohmann_json::nlohmann_json)
@@ -102,6 +103,10 @@ add_dependencies(orientation_calibration_selftest orientation_calibrate)
 add_executable(view_math_selftest tests/view_math_selftest.cpp)
 target_link_libraries(view_math_selftest PRIVATE rayneo_core)
 add_test(NAME view_math_selftest COMMAND view_math_selftest)
+
+add_executable(calibration_fix_selftest tests/calibration_fix_selftest.cpp)
+target_link_libraries(calibration_fix_selftest PRIVATE rayneo_core)
+add_test(NAME calibration_fix_selftest COMMAND calibration_fix_selftest)
 
 # --- The macOS app -----------------------------------------------------------
 if(APPLE)

@@ -1,5 +1,7 @@
 #import "app_delegate.h"
 
+#include "calibration_fix.h"
+
 #include "hotkey.h"
 #include "imu/pose_smoother.h"
 #include "paths.h"
@@ -157,6 +159,8 @@ std::string shell_quote(const std::string& text) {
         action:@selector(calibrateHead:)
            key:@""]
         .enabled = stopped;
+    [self add:menu title:@"Nicken/Neigen umkehren (Kalibrierung korrigieren)" action:@selector(flipFrontBack:) key:@""]
+        .enabled = calibrated;
     [self add:menu title:@"Kompass kalibrieren… (optional)" action:@selector(calibrateCompass:) key:@""].enabled =
         stopped && calibrated;
     if (!mac::screen_capture_allowed()) {
@@ -236,6 +240,25 @@ std::string shell_quote(const std::string& text) {
     }
     std::filesystem::permissions(script, std::filesystem::perms::owner_all, std::filesystem::perm_options::add);
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:ns(script.string())]];
+}
+
+// Nod and tilt mirrored while yaw is right: the calibration swapped front
+// and back. Fix the file and restart the running workspace with it.
+- (void)flipFrontBack:(id)sender {
+    const mac::WorkspaceStatus before = _workspace->status();
+    const bool was_running = before.state != mac::WorkspaceState::stopped;
+    if (was_running) {
+        _workspace->stop();
+    }
+    std::string error;
+    if (!mac::flip_calibration_front_back(mac::calibration_path(), error)) {
+        [self alert:@"Korrektur nicht möglich" text:ns(error)];
+        return;
+    }
+    if (was_running && !_workspace->start(before.preview, error)) {
+        [self alert:@"Neustart nicht möglich" text:ns(error)];
+    }
+    [self refreshIcon];
 }
 
 - (void)calibrateHead:(id)sender {
